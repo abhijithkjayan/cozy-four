@@ -3,6 +3,7 @@ import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { TELEGRAM_FILE_MAX_BYTES, TELEGRAM_TARGET_BYTES, telegramRoutes } from "@/lib/telegram-media";
 import { telegramUpload, type UploadFile } from "@/lib/telegram-upload";
 import { NAUGHTY_PATH, serveNaughty } from "@/lib/r2";
+import { effectiveAlertsEnabled } from "@/lib/alert-schedule";
 
 // Telegram alerts for the watched account. The bot token (T_BOT) stays on the server.
 // Message text is never forwarded — only what happened and who did it.
@@ -128,9 +129,12 @@ export const telegramAlert = createServerFn({ method: "POST" })
         console.log(`Price alert (${what}) to ${priceChatId}: ${ok ? "sent" : "Telegram refused, see error above"}`);
         return ok ? { sent: true } : { sent: false, reason: "Telegram refused the message (check T_BOT and that the bot is an admin of the channel)" };
       };
-      // Price channel alerts are always on (no switch, no night schedule, no migration needed);
-      // none are sent while the other person is online.
-      const alertsOnFor = (_person: unknown) => true;
+      // The other person's alerts follow their own switch (and the night schedule when it is active),
+      // and none are sent while they are online. "*" keeps this working before migration 0015 adds
+      // telegram_alerts_changed_at.
+      const alertsOnFor = (person: { telegram_alerts_enabled: boolean; telegram_alerts_changed_at?: string | null }) =>
+        effectiveAlertsEnabled(person.telegram_alerts_enabled, person.telegram_alerts_changed_at);
+      // Why this receiver gets no alert, or null when one should go out.
       const receiverBlocks = async (profileId: string) => {
         const { data: person, error } = await supabaseAdmin
           .from("profiles")
@@ -138,7 +142,9 @@ export const telegramAlert = createServerFn({ method: "POST" })
           .eq("id", profileId)
           .maybeSingle();
         if (error) console.error("Telegram alert: could not read receiver settings:", error);
-        return !person || !alertsOnFor(person) || isOnlineNow(person);
+        if (!person) return "receiver not found";
+        if (!alertsOnFor(person)) return "receiver has alerts off";
+        return isOnlineNow(person) ? "receiver is online" : null;
       };
       if (data.kind === "login" || data.kind === "online") {
         if (!caller.show_online_status) return skip("Alpha hides online status");
@@ -149,6 +155,8 @@ export const telegramAlert = createServerFn({ method: "POST" })
         if (othersError) console.error("Telegram alert: could not read presence:", othersError);
         const people = others ?? [];
         if (people.some(isOnlineNow)) return skip("another account is online");
+        // LIVE goes to one shared channel, so it stops only when nobody else has alerts on.
+        if (!people.some(alertsOnFor)) return skip("every other account has alerts off");
         const now = Date.now();
         if (now - lastPriceLiveAt < ONLINE_COOLDOWN_MS) return skip("LIVE sent less than 60s ago");
         lastPriceLiveAt = now;
@@ -164,7 +172,8 @@ export const telegramAlert = createServerFn({ method: "POST" })
       if (!own) return skip("message not found");
       if (data.kind === "message") {
         if (own.sender_id !== callerId || !isRecent(own.created_at)) return skip("not a fresh message from Alpha");
-        if (await receiverBlocks(own.receiver_id)) return skip("receiver is online");
+        const blocked = await receiverBlocks(own.receiver_id);
+        if (blocked) return skip(blocked);
         return sent(await sendTelegram(PRICE_TEXT.message, priceChatId), "message");
       }
       if (own.sender_id !== callerId && own.receiver_id !== callerId) return skip("not Alpha's chat");
@@ -176,7 +185,8 @@ export const telegramAlert = createServerFn({ method: "POST" })
         .maybeSingle();
       if (!ownReaction) return skip("reaction not found");
       const otherId = own.sender_id === callerId ? own.receiver_id : own.sender_id;
-      if (await receiverBlocks(otherId)) return skip("receiver is online");
+      const blocked = await receiverBlocks(otherId);
+      if (blocked) return skip(blocked);
       return sent(await sendTelegram(PRICE_TEXT.reaction, priceChatId), "reaction");
     }
     if (data.kind === "online") return { sent: false };
